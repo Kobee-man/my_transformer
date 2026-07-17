@@ -40,22 +40,30 @@ int main() {
         for (auto s : sizes) {
             Tensor A = rand_mat(s.M, s.K, 1);
             Tensor B = rand_mat(s.K, s.N, 2);
-            Tensor gpu = Tensor::zeros({(std::size_t)s.M, (std::size_t)s.N});
-            gemm.run(A.data(), B.data(), s.M, s.N, s.K, gpu.data());
-
             Tensor cpu = matmul2d(A, B);   // golden
 
-            float max_abs = 0.0f, max_rel = 0.0f;
-            for (std::size_t i = 0; i < cpu.numel(); ++i) {
-                float diff = std::fabs(gpu.data()[i] - cpu.data()[i]);
-                float denom = std::max(1.0f, std::fabs(cpu.data()[i]));
-                max_abs = std::max(max_abs, diff);
-                max_rel = std::max(max_rel, diff / denom);
-            }
-            bool ok = max_rel < 1e-4f;
+            auto compare = [&](const Tensor& g) {
+                float mr = 0.0f;
+                for (std::size_t i = 0; i < cpu.numel(); ++i) {
+                    float diff = std::fabs(g.data()[i] - cpu.data()[i]);
+                    float denom = std::max(1.0f, std::fabs(cpu.data()[i]));
+                    mr = std::max(mr, diff / denom);
+                }
+                return mr;
+            };
+
+            Tensor gpu_tiled = Tensor::zeros({(std::size_t)s.M, (std::size_t)s.N});
+            gemm.run(A.data(), B.data(), s.M, s.N, s.K, gpu_tiled.data());
+            float rel_tiled = compare(gpu_tiled);
+
+            Tensor gpu_reg = Tensor::zeros({(std::size_t)s.M, (std::size_t)s.N});
+            gemm.run_reg(A.data(), B.data(), s.M, s.N, s.K, gpu_reg.data());
+            float rel_reg = compare(gpu_reg);
+
+            bool ok = rel_tiled < 1e-4f && rel_reg < 1e-4f;
             all_ok = all_ok && ok;
-            printf("  [%s] %dx%dx%d  max_abs=%.2e max_rel=%.2e\n",
-                   ok ? "OK" : "FAIL", s.M, s.N, s.K, max_abs, max_rel);
+            printf("  [%s] %dx%dx%d  tiled rel=%.2e  reg rel=%.2e\n",
+                   ok ? "OK" : "FAIL", s.M, s.N, s.K, rel_tiled, rel_reg);
         }
 
         if (all_ok) { printf("\n=== GPU GEMM 与 CPU 对拍一致 ===\n"); return 0; }

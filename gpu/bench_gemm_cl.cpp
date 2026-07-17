@@ -53,10 +53,10 @@ int main() {
         printf("GPU: %s\n", dev.name().c_str());
         cl::GpuGemm gpu(dev);
 
-        printf("\nGEMM: CPU(AVX2+MT) vs GPU(compute-only) vs GPU(end-to-end incl. transfer)\n");
+        printf("\nGEMM GFLOP/s: CPU(AVX2+MT) vs GPU-tiled vs GPU-reg (all compute-only)\n");
         printf("==========================================================================\n");
-        printf("%-10s %14s %16s %16s %14s\n",
-               "size", "CPU(GFLOP/s)", "GPU-comp(GFLOP/s)", "GPU-e2e(GFLOP/s)", "comp speedup");
+        printf("%-8s %12s %14s %14s %14s\n",
+               "size", "CPU", "GPU-tiled", "GPU-reg", "reg/CPU");
         printf("--------------------------------------------------------------------------\n");
 
         std::vector<int> ns = {128, 256, 512, 1024, 2048};
@@ -64,15 +64,11 @@ int main() {
             int M = n, N = n, K = n;
             Tensor A = rand_mat(M, K, 1);
             Tensor B = rand_mat(K, N, 2);
-            Tensor C = Tensor::zeros({(std::size_t)M, (std::size_t)N});
 
             int iters = n >= 1024 ? 5 : 20;
 
             // CPU 优化 GEMM
             double cpu_ms = bench_min_ms([&]{ volatile auto c = gemm(A, B, true); (void)c; }, iters, 2);
-
-            // GPU 端到端（含传输）
-            double gpu_e2e_ms = bench_min_ms([&]{ gpu.run(A.data(), B.data(), M, N, K, C.data()); }, iters, 2);
 
             // GPU 纯计算：buffer 预上传，只测 kernel + finish
             size_t bA = (size_t)M*K*4, bB = (size_t)K*N*4, bC = (size_t)M*N*4;
@@ -80,17 +76,21 @@ int main() {
             cl::Buffer bufB(dev, bB, TTR_CL_MEM_READ_ONLY);
             cl::Buffer bufC(dev, bC, TTR_CL_MEM_WRITE_ONLY);
             bufA.write(A.data(), bA); bufB.write(B.data(), bB);
-            double gpu_comp_ms = bench_min_ms([&]{
+
+            double tiled_ms = bench_min_ms([&]{
                 gpu.dispatch(bufA, bufB, bufC, M, N, K); dev.finish();
             }, iters, 3);
+            double reg_ms = bench_min_ms([&]{
+                gpu.dispatch_reg(bufA, bufB, bufC, M, N, K); dev.finish();
+            }, iters, 3);
 
-            printf("%-10d %14.1f %16.1f %16.1f %13.1fx\n",
-                   n, gflops(M,N,K,cpu_ms), gflops(M,N,K,gpu_comp_ms),
-                   gflops(M,N,K,gpu_e2e_ms), cpu_ms / gpu_comp_ms);
+            printf("%-8d %12.1f %14.1f %14.1f %13.1fx\n",
+                   n, gflops(M,N,K,cpu_ms), gflops(M,N,K,tiled_ms),
+                   gflops(M,N,K,reg_ms), cpu_ms > 0 ? gflops(M,N,K,reg_ms)/gflops(M,N,K,cpu_ms) : 0);
         }
         printf("--------------------------------------------------------------------------\n");
-        printf("note: GPU-comp = kernel only (data already on device);\n");
-        printf("      GPU-e2e includes host<->device PCIe transfer each call.\n");
+        printf("note: compute-only (data resident on device). GPU-reg = register-blocked\n");
+        printf("      (each thread computes 8x8 microtile). PCIe transfer excluded.\n");
         return 0;
     } catch (const std::exception& e) {
         printf("异常: %s\n", e.what());
